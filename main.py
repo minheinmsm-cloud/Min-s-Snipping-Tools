@@ -1,3 +1,5 @@
+import base64
+import json
 import math
 import os
 import shutil
@@ -5,19 +7,23 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRect, QRectF, QPointF, QTimer, Signal, QSize, QSizeF, QEvent, QObject, QMimeData, QUrl, QAbstractNativeEventFilter
+from PySide6.QtCore import (Qt, QRect, QRectF, QPointF, QTimer, Signal, QSize, QSizeF, QEvent, QThread,
+                            QObject, QMimeData, QUrl, QAbstractNativeEventFilter, QVariantAnimation,
+                            QAbstractAnimation, QSettings, QBuffer, QIODevice)
 from PySide6.QtGui import (QGuiApplication, QPixmap, QPainter, QColor, QPen,
                            QPainterPath, QPolygonF, QPolygon, QKeySequence,
-                           QShortcut, QFont, QFontMetrics, QIcon, QImage, QTextCursor, QTextDocument, QTextCharFormat)
+                           QShortcut, QFont, QFontMetrics, QIcon, QImage, QTextCursor, QTextDocument, QTextCharFormat, QCursor)
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QVBoxLayout,
                                QHBoxLayout, QToolButton, QMenu, QScrollArea,
                                QLabel, QFileDialog, QColorDialog, QComboBox,
                                QButtonGroup, QFrame, QMessageBox, QLineEdit,
                                QPushButton, QGridLayout, QWidgetAction,
-                               QSystemTrayIcon, QPlainTextEdit, QSizePolicy)
+                               QSystemTrayIcon, QPlainTextEdit, QSizePolicy, QDialog, QInputDialog)
 
 try:
     import cv2
@@ -31,6 +37,12 @@ try:
     HAVE_FFMPEG = True
 except Exception:
     HAVE_FFMPEG = False
+
+try:  # Windows' built-in OCR (offline)
+    from winsdk.windows.media.ocr import OcrEngine as _OcrProbe  # noqa: F401
+    HAVE_OCR = True
+except Exception:
+    HAVE_OCR = False
 
 STYLE = """
 QMainWindow, QWidget#root { background: #f3f3f3; font-family: 'Segoe UI'; }
@@ -1214,7 +1226,7 @@ class Canvas(QWidget):
 
 
 # ------------------------------------------------------------------ icons
-ACCENT = {"add_img": "#0f6cbd", "text": "#0f6cbd", "rec": "#d13438", "pen": "#d13438", "highlighter": "#f2b800", "new": "#0f6cbd", "save": "#0f6cbd"}
+ACCENT = {"ocr": "#0f6cbd", "add_img": "#0f6cbd", "text": "#0f6cbd", "rec": "#d13438", "pen": "#d13438", "highlighter": "#f2b800", "new": "#0f6cbd", "save": "#0f6cbd"}
 
 
 def make_icon(name):
@@ -1366,6 +1378,15 @@ def make_icon(name):
             ang = math.atan2(5, 9.5)
             for d in (-0.5, 0.5):
                 L(19.5, 20.5, 19.5 - math.cos(ang + d) * 4.5, 20.5 - math.sin(ang + d) * 4.5)
+        elif name == "ocr":
+            for x, y, sx, sy in ((3.5, 3.5, 1, 1), (20.5, 3.5, -1, 1), (3.5, 20.5, 1, -1), (20.5, 20.5, -1, -1)):
+                path = QPainterPath(QPointF(x, y + sy * 5.5))
+                path.lineTo(x, y)
+                path.lineTo(x + sx * 5.5, y)
+                p.drawPath(path)
+            p.setPen(QPen(QColor(acc), 2.4, Qt.SolidLine, Qt.RoundCap))
+            L(8.5, 8.5, 15.5, 8.5)
+            L(12, 8.5, 12, 16)
         elif name == "hand":
             for x, top in ((8.5, 6.5), (11.5, 4.5), (14.5, 5), (17.5, 7.5)):
                 L(x, top, x, 13)
@@ -1628,7 +1649,7 @@ def app_icon():
 
 
 class HotkeyFilter(QAbstractNativeEventFilter):
-    """Receives WM_HOTKEY messages (global shortcuts such as F12)."""
+    """Receives WM_HOTKEY messages (global shortcuts such as F11)."""
 
     def __init__(self, on_hotkey):
         super().__init__()
@@ -1649,6 +1670,496 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         except Exception:
             pass
         return False, 0
+
+
+# --------------------------------------------- Windows-style "copied" check animation
+def check_icon(progress, alpha):
+    """A check mark that is drawn stroke by stroke (progress 0..1) and can fade (alpha 1..0)."""
+    S = 96
+    pm = QPixmap(S, S)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(S / 24, S / 24)
+    col = QColor("#2b2b2b")
+    col.setAlphaF(max(0.0, min(1.0, alpha)))
+    p.setPen(QPen(col, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    pts = [QPointF(6.5, 12.8), QPointF(10.6, 16.9), QPointF(18.0, 8.0)]
+    segs = [math.hypot(b.x() - a.x(), b.y() - a.y()) for a, b in zip(pts, pts[1:])]
+    remain = progress * sum(segs)
+    path = QPainterPath(pts[0])
+    for (a, b), length in zip(zip(pts, pts[1:]), segs):
+        if remain <= 0:
+            break
+        f = min(1.0, remain / length)
+        path.lineTo(QPointF(a.x() + (b.x() - a.x()) * f, a.y() + (b.y() - a.y()) * f))
+        remain -= length
+    p.drawPath(path)
+    p.end()
+    return QIcon(pm)
+
+
+def animate_check(btn, text=None):
+    """Like the Snipping Tool: the Copy icon turns into a check mark that draws itself, stays a moment,
+    fades out, and the Copy icon comes back (about one second)."""
+    anim = getattr(btn, "_check_anim", None)
+    if anim is not None and anim.state() == QAbstractAnimation.Running:
+        anim.setCurrentTime(0)  # clicked again: just replay
+        return
+    base = (btn.icon(), btn.text())
+    anim = QVariantAnimation(btn)
+    anim.setDuration(1000)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1000.0)
+
+    def tick(v):
+        ms = float(v)
+        prog = min(1.0, ms / 250.0)
+        prog = 1 - (1 - prog) ** 3  # ease-out draw-on
+        alpha = 1.0 if ms < 700 else max(0.0, 1.0 - (ms - 700) / 250.0)
+        btn.setIcon(check_icon(prog, alpha))
+
+    def done():
+        btn.setIcon(base[0])
+        btn.setText(base[1])
+
+    anim.valueChanged.connect(tick)
+    anim.finished.connect(done)
+    if text is not None:
+        btn.setText(text)
+    btn._check_anim = anim
+    anim.start()
+
+
+# ------------------------------------------------------- text extractor (OCR)
+def ocr_prepare(pm):
+    """QPixmap -> (BGRA bytes, w, h, scale) sized for the Windows OCR engine (max 2600 px)."""
+    w0, h0 = pm.width(), pm.height()
+    m = max(w0, h0)
+    scale = 1.0
+    if m < 1200:  # small snips read better when enlarged
+        scale = min(2.0, 2600 / m)
+    elif m > 2600:
+        scale = 2600 / m
+    w, h = max(1, int(w0 * scale)), max(1, int(h0 * scale))
+    img = QImage(w, h, QImage.Format_ARGB32)
+    img.fill(Qt.white)  # transparent areas (freeform snips) become white
+    p = QPainter(img)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    p.drawPixmap(QRectF(0, 0, w, h), pm, QRectF(pm.rect()))
+    p.end()
+    return bytes(img.constBits()), w, h, scale
+
+
+class OcrWorker(QThread):
+    """Runs Windows' built-in OCR (offline) off the UI thread."""
+    result = Signal(object)
+
+    def __init__(self, data, w, h, scale):
+        super().__init__()
+        self.data, self.w, self.h, self.scale = data, w, h, scale
+
+    def run(self):
+        try:
+            import asyncio
+            res = asyncio.run(self._recognize())
+            res["scale"] = self.scale
+            self.result.emit(res)
+        except Exception as ex:  # show the reason instead of crashing
+            self.result.emit({"error": str(ex) or ex.__class__.__name__})
+
+    async def _recognize(self):
+        from winsdk.windows.media.ocr import OcrEngine
+        from winsdk.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat
+        from winsdk.windows.storage.streams import DataWriter
+        engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            raise RuntimeError("Windows has no OCR language installed "
+                               "(Settings > Time & language > Language & region).")
+        writer = DataWriter()
+        writer.write_bytes(self.data)
+        bmp = SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), BitmapPixelFormat.BGRA8,
+                                                     self.w, self.h)
+        res = await engine.recognize_async(bmp)
+        lines = []
+        for ln in res.lines:
+            words = [(wd.text, wd.bounding_rect.x, wd.bounding_rect.y, wd.bounding_rect.width,
+                      wd.bounding_rect.height) for wd in ln.words]
+            lines.append((ln.text, words))
+        return {"text": "\n".join(t for t, _ in lines), "lines": lines}
+
+
+# ------------------------------------------------------------ AI text scan (Claude API)
+AI_MODEL = "claude-sonnet-5-5"  # change here if you prefer a cheaper / different model
+AI_PROMPT = ("Transcribe all text visible in this image exactly as written, in natural reading order. "
+             "Keep the line breaks. For tables, put each row on one line with the columns separated by a tab. "
+             "Do not translate, do not explain, do not add any commentary. "
+             "If there is no text, reply exactly: [no text]")
+
+
+def ai_prepare(pm):
+    """QPixmap -> (base64 text, mime type) small enough for the API."""
+    if max(pm.width(), pm.height()) > 1800:
+        pm = pm.scaled(1800, 1800, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    data, mime = b"", "image/png"
+    for fmt, mime, quality in (("PNG", "image/png", -1), ("JPEG", "image/jpeg", 88)):
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        pm.save(buf, fmt, quality)
+        data = bytes(buf.data())
+        if len(data) < 4_500_000:
+            break
+    return base64.b64encode(data).decode("ascii"), mime
+
+
+class AiWorker(QThread):
+    """Sends the picture to Claude and returns the transcribed text (needs internet + an API key)."""
+    result = Signal(object)
+
+    def __init__(self, b64, mime, key):
+        super().__init__()
+        self.b64, self.mime, self.key = b64, mime, key
+
+    def run(self):
+        try:
+            body = json.dumps({
+                "model": AI_MODEL, "max_tokens": 4096,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": self.mime, "data": self.b64}},
+                    {"type": "text", "text": AI_PROMPT}]}]}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.anthropic.com/v1/messages", data=body, method="POST",
+                headers={"x-api-key": self.key, "anthropic-version": "2023-06-01",
+                         "content-type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
+            self.result.emit({"text": "" if text == "[no text]" else text})
+        except urllib.error.HTTPError as ex:
+            try:
+                msg = json.loads(ex.read().decode("utf-8"))["error"]["message"]
+            except Exception:
+                msg = f"HTTP error {ex.code}"
+            self.result.emit({"error": msg})
+        except Exception as ex:
+            self.result.emit({"error": str(ex) or ex.__class__.__name__})
+
+
+class TextResultDialog(QDialog):
+    """Shows the snip with the detected words outlined, and the text with a 'Copy all text' button."""
+
+    def __init__(self, pm):
+        super().__init__(None)
+        self.pm = pm
+        self.setWindowTitle("Text extractor")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.resize(860, 500)
+        lay = QVBoxLayout(self)
+        self.status = QLabel("Reading text...")
+        self.status.setStyleSheet("font-size: 15px; font-weight: 600; color: #0f4c81;")
+        lay.addWidget(self.status)
+        body = QHBoxLayout()
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumSize(340, 300)
+        self.preview.setStyleSheet("background: #f6f6f6; border: 1px solid #ddd;")
+        self.edit = QPlainTextEdit()
+        self.edit.setStyleSheet("font-size: 15px;")
+        body.addWidget(self.preview, 1)
+        body.addWidget(self.edit, 1)
+        lay.addLayout(body, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        self.ai_handler = None
+        self.btn_ai = QPushButton("AI scan")
+        self.btn_ai.setMinimumHeight(38)
+        self.btn_ai.setToolTip("Re-read this snip with AI (needs internet and an Anthropic API key)")
+        self.btn_ai.clicked.connect(lambda: self.ai_handler and self.ai_handler(self))
+        self.btn_copy = QPushButton("Copy all text")
+        self.btn_copy.setMinimumHeight(38)
+        self.btn_copy.setIconSize(QSize(20, 20))
+        self.btn_copy.setMinimumWidth(140)
+        self.btn_copy.setEnabled(False)
+        self.btn_copy.clicked.connect(self.copy_all)
+        close = QPushButton("Close")
+        close.setMinimumHeight(38)
+        close.clicked.connect(self.close)
+        row.addWidget(self.btn_ai)
+        row.addWidget(self.btn_copy)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self._show_preview()
+
+    def _show_preview(self, lines=None, scale=1.0):
+        img = self.pm.scaled(QSize(400, 340), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if lines:
+            k = img.width() / self.pm.width() / scale
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor("#2a76c6"), 1.5))
+            p.setBrush(QColor(42, 118, 198, 70))
+            for _t, words in lines:
+                for _w, x, y, w, h in words:
+                    p.drawRect(QRectF(x * k, y * k, w * k, h * k))
+            p.end()
+        self.preview.setPixmap(img)
+
+    def set_result(self, res):
+        if "error" in res:
+            self.status.setText("Could not read the text: " + res["error"])
+            self.status.setStyleSheet("font-size: 14px; font-weight: 600; color: #b00020;")
+            return
+        self._show_preview(res["lines"], res["scale"])
+        text = res["text"].strip()
+        if not text:
+            self.status.setText("No text found in this snip.")
+            return
+        self.edit.setPlainText(text)
+        self.btn_copy.setEnabled(True)
+        self.status.setText(f"Found {len(text.split())} words  -  click 'Copy all text', then paste anywhere")
+
+    def begin_ai(self):
+        self.status.setText("AI is reading the picture...")
+        self.status.setStyleSheet("font-size: 15px; font-weight: 600; color: #0f4c81;")
+        self.btn_ai.setEnabled(False)
+
+    def set_ai_result(self, res):
+        self.btn_ai.setEnabled(True)
+        if "error" in res:
+            self.status.setText("AI scan failed: " + res["error"])
+            self.status.setStyleSheet("font-size: 14px; font-weight: 600; color: #b00020;")
+            return
+        text = res["text"].strip()
+        if not text:
+            self.status.setText("AI found no text in this picture.")
+            return
+        self.edit.setPlainText(text)
+        self.btn_copy.setEnabled(True)
+        self.status.setText(f"AI scan done ({len(text.split())} words)  -  check it, then 'Copy all text'")
+
+    def copy_all(self):
+        QGuiApplication.clipboard().setText(self.edit.toPlainText())
+        animate_check(self.btn_copy)
+
+
+class TextExtractOverlay(QWidget):
+    """Like the Snipping Tool's Text extractor: drag over text on the dimmed screen, the words are
+    outlined in place, and 'Copy all text' (or Ctrl+C) copies them. Drag over words to copy only those."""
+    ocr_request = Signal(object)  # cropped QPixmap, to be read by the window's OCR worker
+    ai_request = Signal(object)   # cropped QPixmap, to be read by AI instead
+    closed = Signal()
+
+    def __init__(self, shot, vgeo):
+        super().__init__()
+        self.shot = shot
+        self.phase = "select"  # select -> reading -> result
+        self.start = self.end = None
+        self.region = QRectF()
+        self.words = []  # {"t": text, "r": QRectF (widget coords), "line": int, "sel": bool}
+        self.band = self.band_start = None
+        self.crop, self._closing = None, False
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setCursor(Qt.CrossCursor)
+        self.setGeometry(vgeo)
+        self._vgeo = vgeo
+        self._build_bar()
+        self.show()
+        self.activateWindow()
+        self.setFocus()
+
+    # ---- top bar:  <  |  Copy all text  |  X
+    def _build_bar(self):
+        self.bar = QFrame(self)
+        self.bar.setCursor(Qt.ArrowCursor)
+        self.bar.setStyleSheet(
+            "QFrame { background: white; border: 1px solid #c8c8c8; border-radius: 9px; }"
+            "QPushButton, QToolButton { border: none; border-radius: 6px; padding: 7px 14px; font-size: 14px;"
+            " color: #222; background: transparent; }"
+            "QPushButton:hover, QToolButton:hover { background: #e9e9e9; }"
+            "QPushButton:disabled { color: #8a8a8a; }")
+        lay = QHBoxLayout(self.bar)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(2)
+        self.btn_back = QToolButton()
+        self.btn_back.setText("<")
+        self.btn_back.setToolTip("Select another area")
+        self.btn_back.clicked.connect(self.restart)
+        self.btn_copy = QPushButton()
+        self.btn_copy.setIconSize(QSize(20, 20))
+        self.btn_copy.clicked.connect(self.copy_and_close)
+        self.btn_ai = QPushButton("AI scan")
+        self.btn_ai.setToolTip("Read this area with AI (needs internet and an Anthropic API key)")
+        self.btn_ai.clicked.connect(self.ai_and_close)
+        self.btn_close = QToolButton()
+        self.btn_close.setText("X")
+        self.btn_close.setToolTip("Close (Esc)")
+        self.btn_close.clicked.connect(self.close_overlay)
+        for b in (self.btn_back, self.btn_copy, self.btn_ai, self.btn_close):
+            b.setFocusPolicy(Qt.NoFocus)
+            lay.addWidget(b)
+        self.btn_back.hide()
+        self.btn_ai.hide()
+        self._set_bar("Drag over the text you want to copy", False)
+
+    def _set_bar(self, text, enabled):
+        self.btn_copy.setText(text)
+        self.btn_copy.setEnabled(enabled)
+        self.btn_back.setVisible(self.phase != "select")
+        self.btn_ai.setVisible(self.phase != "select")
+        self.bar.adjustSize()
+        scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        g = scr.geometry()
+        self.bar.move(g.center().x() - self._vgeo.x() - self.bar.width() // 2, g.top() - self._vgeo.y() + 16)
+
+    # ---- state
+    def restart(self):
+        self.phase = "select"
+        self.words, self.region, self.start, self.end, self.band = [], QRectF(), None, None, None
+        self._closing = False
+        self._set_bar("Drag over the text you want to copy", False)
+        self.update()
+
+    def set_result(self, res):
+        if not self.isVisible() or self.phase != "reading":
+            return
+        self.phase = "result"
+        if "error" in res:
+            self._set_bar("Could not read text: " + res["error"][:80], False)
+            return
+        ratio = self.shot.width() / self.width()
+        sc, r = res["scale"], self.region
+        self.words = []
+        for li, (_t, words) in enumerate(res["lines"]):
+            for wt, x, y, w, h in words:
+                self.words.append({"t": wt, "line": li, "sel": False,
+                                   "r": QRectF(r.x() + x / sc / ratio, r.y() + y / sc / ratio,
+                                               w / sc / ratio, h / sc / ratio)})
+        if self.words:
+            self._update_copy_label()
+        else:
+            self._set_bar("No text found", False)
+        self.update()
+
+    def _update_copy_label(self):
+        any_sel = any(w["sel"] for w in self.words)
+        self._set_bar("Copy selected text" if any_sel else "Copy all text", True)
+
+    def _text(self):
+        chosen = [w for w in self.words if w["sel"]] or self.words
+        lines = {}
+        for w in chosen:
+            lines.setdefault(w["line"], []).append(w["t"])
+        return "\n".join(" ".join(ws) for _, ws in sorted(lines.items()))
+
+    def copy_and_close(self):
+        text = self._text()
+        if not text or self._closing:
+            return
+        QGuiApplication.clipboard().setText(text)
+        self._closing = True
+        animate_check(self.btn_copy, text="Copied")  # the check mark draws itself, like the Snipping Tool
+        QTimer.singleShot(800, self.close_overlay)
+
+    def ai_and_close(self):
+        if self.crop is not None and not self._closing:
+            self._closing = True
+            pm = self.crop
+            self.close_overlay()  # close first so the key / result windows are not hidden behind it
+            QTimer.singleShot(0, lambda: self.ai_request.emit(pm))
+
+    def close_overlay(self):
+        self.close()
+        self.closed.emit()
+
+    # ---- painting
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.drawPixmap(self.rect(), self.shot)
+        dim = QColor(0, 0, 0, 125)
+        r = self.region
+        if self.phase == "select" and self.start is not None and self.end is not None:
+            r = QRectF(self.start, self.end).normalized()
+        if r.isValid() and not r.isEmpty():
+            full, hole = QPainterPath(), QPainterPath()
+            full.addRect(QRectF(self.rect()))
+            hole.addRect(r)
+            p.fillPath(full.subtracted(hole), dim)
+            p.setPen(QPen(QColor("white"), 3))  # white corner marks around the area
+            n = min(22.0, r.width() / 3, r.height() / 3)
+            for cx, cy, sx, sy in ((r.left(), r.top(), 1, 1), (r.right(), r.top(), -1, 1),
+                                   (r.left(), r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)):
+                p.drawLine(QPointF(cx, cy), QPointF(cx + sx * n, cy))
+                p.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * n))
+        else:
+            p.fillRect(self.rect(), dim)
+        p.setRenderHint(QPainter.Antialiasing)
+        for w in self.words:
+            if w["sel"]:
+                p.setPen(QPen(QColor(0, 120, 215), 1))
+                p.setBrush(QColor(0, 120, 215, 120))
+            else:
+                p.setPen(QPen(QColor(255, 255, 255, 210), 1))
+                p.setBrush(QColor(255, 255, 255, 80))
+            p.drawRoundedRect(w["r"], 2, 2)
+        if self.band is not None:
+            p.setPen(QPen(QColor(0, 120, 215), 1, Qt.DashLine))
+            p.setBrush(QColor(0, 120, 215, 40))
+            p.drawRect(self.band)
+
+    # ---- mouse / keys
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        pt = e.position()
+        if self.phase == "result" and self.words and self.region.contains(pt):
+            self.band_start, self.band = pt, QRectF(pt, pt)  # drag over words to pick some of them
+            return
+        self.restart()
+        self.phase = "select"
+        self.start = self.end = pt
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        pt = e.position()
+        if self.band is not None:
+            self.band = QRectF(self.band_start, pt).normalized()
+            for w in self.words:
+                w["sel"] = self.band.intersects(w["r"])
+            self.update()
+        elif self.phase == "select" and self.start is not None:
+            self.end = pt
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        if self.band is not None:
+            if self.band.width() < 4 and self.band.height() < 4:  # a plain click clears the selection
+                for w in self.words:
+                    w["sel"] = False
+            self.band = None
+            self._update_copy_label()
+            self.update()
+            return
+        if self.phase == "select" and self.start is not None:
+            r = QRectF(self.start, e.position()).normalized()
+            self.start = self.end = None
+            if r.width() < 12 or r.height() < 12:  # too small: try again
+                self.update()
+                return
+            self.region, self.phase = r, "reading"
+            self._set_bar("Reading text...", False)
+            k = self.shot.width() / self.width()
+            self.crop = self.shot.copy(QRect(int(r.x() * k), int(r.y() * k),
+                                             int(r.width() * k), int(r.height() * k)))
+            self.ocr_request.emit(self.crop)
+            self.update()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.close_overlay()
+        elif e.key() == Qt.Key_C and (e.modifiers() & Qt.ControlModifier) and self.phase == "result":
+            self.copy_and_close()
 
 
 PALETTE = ["#e81123", "#ff8c00", "#ffb900", "#107c10", "#00b7c3", "#0078d4",
@@ -1690,12 +2201,13 @@ def make_color_menu(parent, on_pick, allow_none=False):
 class SnipWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SNP Editor   -   F12  =  quick snip")
+        self.setWindowTitle("SNP Editor   -   F11 = snip   |   Shift+F11 = copy text")
         self.resize(1000, 640)
         self.mode, self.delay = "rect", 0
         self.capture, self.view = "photo", "none"
         self.overlay = self.rec = self.bar = self.frame = None
         self.adding = False
+        self.text_pending, self._was_visible, self._text_dialog, self._workers = False, True, None, []
         self._quitting = self._tray_hint = False
         self.video_path = ""
 
@@ -1712,6 +2224,9 @@ class SnipWindow(QMainWindow):
         self.btn_add = self._btn("add_img", self.add_snip, "Ctrl+Shift+N", "Add",
                                  "Add another snip next to this image")
         r1.addWidget(self.btn_add)
+        self.btn_ocr = self._btn("ocr", self.text_snip, "Ctrl+Shift+T", "Text",
+                                 "Text extractor: snip an area and copy its text  (Shift+F11)")
+        r1.addWidget(self.btn_ocr)
 
         self.cap_group = QButtonGroup(self)
         self.cap_group.setExclusive(True)
@@ -1751,7 +2266,7 @@ class SnipWindow(QMainWindow):
             act.triggered.connect(lambda _=False, s=s: self._set_delay(s))
         self.btn_delay.setMenu(dm)
         r1.addWidget(self.btn_delay)
-        self.key_hint = QLabel("Quick snip:  press  F12")
+        self.key_hint = QLabel("F11 = snip      Shift+F11 = copy text")
         self.key_hint.setStyleSheet("color:#0f4c81; background:#e8f1fb; border-radius:5px; padding:4px 10px;"
                                     " font-size:13px; font-weight:600;")
         self.key_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -1770,6 +2285,9 @@ class SnipWindow(QMainWindow):
         self.btn_more.setPopupMode(QToolButton.InstantPopup)
         self.btn_more.setStyleSheet("QToolButton::menu-indicator { image: none; }")
         mm = QMenu(self)
+        mm.addAction("Extract text from this image", self.extract_text_from_image)
+        mm.addAction("AI scan this image", self.ai_scan_image)
+        mm.addAction("AI scan: set API key...", lambda: self._ai_key(force_ask=True))
         mm.addAction("About", lambda: QMessageBox.about(self, "About", "SNP Editor\nBuilt with PySide6"))
         mm.addAction("Exit", self.quit_app)
         self.btn_more.setMenu(mm)
@@ -1848,7 +2366,7 @@ class SnipWindow(QMainWindow):
         self.scroll.setWidget(self.canvas)
         self.canvas.scroll = self.scroll
         self.scroll.viewport().installEventFilter(self)
-        self.hint = QLabel("Press  New  (Ctrl+N)  or  F12  to take a snip")
+        self.hint = QLabel("Press  New  (Ctrl+N)  or  F11  to take a snip")
         self.hint.setAlignment(Qt.AlignCenter)
         self.hint.setStyleSheet("color:#777; font-size:14px; background:white;")
         self.float_hint = QLabel("Drag a picture to move it (it snaps into line)  -  drag the blue corner grips to resize  -  press Add for more  -  "
@@ -1997,6 +2515,7 @@ class SnipWindow(QMainWindow):
         photo = kind == "photo"
         self.btn_mode.setVisible(photo)
         self.btn_add.setVisible(photo)
+        self.btn_ocr.setVisible(photo)
         self.btn_delay.setVisible(photo)
         self.tools_bar.setVisible(photo)
 
@@ -2004,29 +2523,131 @@ class SnipWindow(QMainWindow):
         """Take another snip and place it next to the current image."""
         self.new_snip(add=self.view == "image")
 
+    def text_snip(self):
+        """Snip an area, read its text (Windows OCR) and offer 'Copy all text'."""
+        if self.rec_active():
+            return
+        if not HAVE_OCR:
+            self._ocr_missing()
+            return
+        self.text_pending = True
+        self.new_snip()
+
+    def extract_text_from_image(self):
+        if self.view == "image":
+            self._start_ocr(self.canvas.export_pixmap())
+        else:
+            QMessageBox.information(self, "Text extractor", "Take a snip first, or use the Text button.")
+
+    def _text_overlay_ocr(self, pm):
+        """The overlay asked for the selected area to be read."""
+        data, w, h, scale = ocr_prepare(pm)
+        worker = OcrWorker(data, w, h, scale)
+        worker.result.connect(self.overlay.set_result)
+        worker.finished.connect(lambda wk=worker: self._workers.remove(wk) if wk in self._workers else None)
+        self._workers.append(worker)  # keep a reference until it is done
+        worker.start()
+
+    def _text_overlay_closed(self):
+        if self._was_visible:
+            self._show_window()
+
+    def _ai_key(self, force_ask=False):
+        st = QSettings("SNPEditor", "SNPEditor")
+        key = "" if force_ask else str(st.value("anthropic_key", "") or "")
+        if not key:
+            key, ok = QInputDialog.getText(
+                self, "AI text scan",
+                "Paste your Anthropic API key.\nIt is saved on this PC only. "
+                "AI scan uploads the picture to Anthropic.", QLineEdit.Password)
+            key = key.strip() if ok else ""
+            if key:
+                st.setValue("anthropic_key", key)
+        return key
+
+    def _start_ai(self, pm, dlg=None):
+        """Read a picture with AI. Opens the text window if it isn't open yet."""
+        key = self._ai_key()
+        if not key:
+            return
+        if dlg is None:
+            if self._text_dialog is not None:
+                self._text_dialog.close()
+            dlg = TextResultDialog(pm)
+            dlg.ai_handler = lambda d: self._start_ai(d.pm, d)
+            self._text_dialog = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        dlg.begin_ai()
+        b64, mime = ai_prepare(pm)
+        worker = AiWorker(b64, mime, key)
+        worker.result.connect(dlg.set_ai_result)
+        worker.finished.connect(lambda wk=worker: self._workers.remove(wk) if wk in self._workers else None)
+        self._workers.append(worker)
+        worker.start()
+
+    def ai_scan_image(self):
+        if self.view == "image":
+            self._start_ai(self.canvas.export_pixmap())
+        else:
+            QMessageBox.information(self, "AI text scan", "Take a snip first.")
+
+    def _ocr_missing(self):
+        QMessageBox.warning(self, "Text extractor unavailable",
+                            "Windows text recognition (package 'winsdk') is not available in this build.")
+
+    def _start_ocr(self, pm):
+        if not HAVE_OCR:
+            self._ocr_missing()
+            return
+        if self._text_dialog is not None:
+            self._text_dialog.close()
+        dlg = TextResultDialog(pm)
+        dlg.ai_handler = lambda d: self._start_ai(d.pm, d)
+        data, w, h, scale = ocr_prepare(pm)
+        worker = OcrWorker(data, w, h, scale)
+        worker.result.connect(dlg.set_result)
+        worker.finished.connect(lambda wk=worker: self._workers.remove(wk) if wk in self._workers else None)
+        self._workers.append(worker)  # keep a reference until it is done
+        self._text_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        worker.start()
+
     def new_snip(self, add=False):
         if self.rec_active():
             return
         self.adding = add
-        if self.capture == "video" and not HAVE_CV:
+        if self.capture == "video" and not HAVE_CV and not self.text_pending:
             QMessageBox.warning(self, "Recording unavailable",
                                 "OpenCV is missing, so screen recording can't be used.")
             return
         delay = self.delay if self.capture == "photo" else 0
+        self._was_visible = self.isVisible()
         self.hide()
         QTimer.singleShot(delay * 1000 + 300, self._capture)
 
     def _capture(self):
         shot, vgeo = grab_all()
-        if self.capture == "video":
+        if self.capture == "video" and not self.text_pending:
             self.overlay = SnipOverlay(shot, vgeo, "rect", video=True)
             self.overlay.region.connect(self._region_selected)
             self.overlay.done.connect(self._on_done)  # emitted only on cancel
             return
-        if self.mode == "full":
+        if self.text_pending:  # text extractor: in-place overlay like the Snipping Tool
+            self.text_pending = False
+            self.overlay = TextExtractOverlay(shot, vgeo)
+            self.overlay.ocr_request.connect(self._text_overlay_ocr)
+            self.overlay.ai_request.connect(lambda pm: self._start_ai(pm))
+            self.overlay.closed.connect(self._text_overlay_closed)
+            return
+        mode = self.mode
+        if mode == "full":
             self._on_done(shot)
             return
-        self.overlay = SnipOverlay(shot, vgeo, self.mode)
+        self.overlay = SnipOverlay(shot, vgeo, mode)
         self.overlay.done.connect(self._on_done)
 
     def _show_window(self):
@@ -2036,6 +2657,13 @@ class SnipWindow(QMainWindow):
 
     def _on_done(self, pm):
         adding, self.adding = self.adding, False
+        text, self.text_pending = self.text_pending, False
+        if text:  # text extractor: read the snip, leave the picture alone
+            if pm is not None:
+                self._start_ocr(pm)
+            if self._was_visible:
+                self._show_window()
+            return
         self._show_window()
         if pm is not None:
             if adding and self.view == "image":
@@ -2049,14 +2677,15 @@ class SnipWindow(QMainWindow):
                         max(self.height(), min(int(vr.height()) + 190, 900)))
         self._refresh()
 
-    # ---- tray + global hotkeys (F12)
+    # ---- tray + global hotkeys (F11)
     def _init_tray(self):
         self.tray = QSystemTrayIcon(app_icon(), self)
-        self.tray.setToolTip("SNP Editor - press F12 to take a snip")
+        self.tray.setToolTip("SNP Editor - press F11 to take a snip")
         tm = QMenu(self)
         tm.addAction("New snip", lambda: self.new_snip())
+        tm.addAction("Text extractor (Shift+F11)", lambda: self.text_snip())
         tm.addAction("Open SNP Editor", self._show_window)
-        self.act_hotkey = tm.addAction("F12 quick snip (on / off)")
+        self.act_hotkey = tm.addAction("F11 quick snip (on / off)")
         self.act_hotkey.setCheckable(True)
         self.act_hotkey.setChecked(True)
         self.act_hotkey.toggled.connect(self._set_hotkey_enabled)
@@ -2073,6 +2702,7 @@ class SnipWindow(QMainWindow):
     def _init_hotkeys(self):
         self._hk_ids, self._hook, self._hook_proc = [], None, None
         self._hotkey_enabled, self._f12_down, self._f12_registered = True, False, False
+        self._reg = {"snip": False, "text": False}
         if sys.platform != "win32":
             return
         import ctypes
@@ -2088,12 +2718,14 @@ class SnipWindow(QMainWindow):
         QApplication.instance().aboutToQuit.connect(self._unregister_hotkeys)
 
     def _register_f12(self):
-        """F12 is 'reserved for debuggers', so Windows may refuse RegisterHotKey: then use a keyboard hook."""
+        """F11 / Shift+F11. If Windows refuses RegisterHotKey for a key, a keyboard hook handles it instead."""
         import ctypes
         from ctypes import wintypes
         user32 = ctypes.windll.user32
-        if user32.RegisterHotKey(None, 2, 0x4000, 0x7B):
-            self._f12_registered = True
+        self._reg["snip"] = bool(user32.RegisterHotKey(None, 2, 0x4000, 0x7A))
+        self._reg["text"] = bool(user32.RegisterHotKey(None, 3, 0x4000 | 0x4, 0x7A))  # Shift+F11
+        self._f12_registered = self._reg["snip"]
+        if all(self._reg.values()):
             return
         kernel32 = ctypes.windll.kernel32
         LRESULT = ctypes.c_ssize_t
@@ -2108,6 +2740,8 @@ class SnipWindow(QMainWindow):
         user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
         user32.CallNextHookEx.restype = LRESULT
         user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
@@ -2115,14 +2749,17 @@ class SnipWindow(QMainWindow):
             try:
                 if n_code == 0 and self._hotkey_enabled:
                     kb = KBD.from_address(l_param)
-                    if kb.vkCode == 0x7B and not (kb.flags & 0x10):  # F12, not injected
-                        if w_param in (0x100, 0x104):  # key down
-                            if not self._f12_down:  # ignore auto-repeat
-                                self._f12_down = True
-                                QTimer.singleShot(0, self._hotkey_snip)
-                        else:
-                            self._f12_down = False
-                        return 1  # swallow F12 so other programs don't react to it
+                    if kb.vkCode == 0x7A and not (kb.flags & 0x10):  # F11, not injected
+                        shift = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+                        kind = "text" if shift else "snip"
+                        if not self._reg[kind]:  # only what RegisterHotKey could not take
+                            if w_param in (0x100, 0x104):  # key down
+                                if not self._f12_down:  # ignore auto-repeat
+                                    self._f12_down = True
+                                    QTimer.singleShot(0, self._hotkey_text if shift else self._hotkey_snip)
+                            else:
+                                self._f12_down = False
+                            return 1  # swallow it so other programs don't react
             except Exception:
                 pass
             return user32.CallNextHookEx(None, n_code, w_param, l_param)
@@ -2131,43 +2768,52 @@ class SnipWindow(QMainWindow):
         self._hook = user32.SetWindowsHookExW(13, self._hook_proc, kernel32.GetModuleHandleW(None), 0)
 
     def _set_hotkey_enabled(self, on):
-        """Tray switch: F12 back to normal for other programs (e.g. browser dev tools)."""
+        """Tray switch: F11 back to normal for other programs (e.g. browser dev tools)."""
         self._hotkey_enabled = bool(on)
-        if sys.platform == "win32" and self._f12_registered:
+        if sys.platform == "win32":
             import ctypes
-            if on:
-                ctypes.windll.user32.RegisterHotKey(None, 2, 0x4000, 0x7B)
-            else:
-                ctypes.windll.user32.UnregisterHotKey(None, 2)
+            for hid, mods, kind in ((2, 0x4000, "snip"), (3, 0x4004, "text")):
+                if self._reg[kind]:
+                    if on:
+                        ctypes.windll.user32.RegisterHotKey(None, hid, mods, 0x7A)
+                    else:
+                        ctypes.windll.user32.UnregisterHotKey(None, hid)
 
     def _unregister_hotkeys(self):
         if sys.platform != "win32":
             return
         import ctypes
-        for hid in self._hk_ids + ([2] if self._f12_registered else []):
+        ids = self._hk_ids + [h for h, k in ((2, "snip"), (3, "text")) if self._reg[k]]
+        for hid in ids:
             ctypes.windll.user32.UnregisterHotKey(None, hid)
         if self._hook:
             ctypes.windll.user32.UnhookWindowsHookEx(self._hook)
             self._hook = None
 
-    def _on_hotkey(self, _hid):
-        QTimer.singleShot(0, self._hotkey_snip)  # leave the native message handler first
+    def _on_hotkey(self, hid):
+        # leave the native message handler first, then act
+        QTimer.singleShot(0, self._hotkey_text if hid == 3 else self._hotkey_snip)
 
     def _hotkey_snip(self):
         if self.rec_active() or (self.overlay is not None and self.overlay.isVisible()):
             return
         self.new_snip()
 
+    def _hotkey_text(self):
+        if self.rec_active() or (self.overlay is not None and self.overlay.isVisible()):
+            return
+        self.text_snip()
+
     def closeEvent(self, e):
         if self._quitting or not self.tray.isVisible():
             e.accept()
             return
-        e.ignore()  # keep running in the tray so F12 still works
+        e.ignore()  # keep running in the tray so F11 still works
         self.hide()
         if not self._tray_hint:
             self._tray_hint = True
             self.tray.showMessage("SNP Editor is still running",
-                                  "Press F12 to take a snip. Right-click the tray icon to exit.",
+                                  "Press F11 to take a snip. Right-click the tray icon to exit.",
                                   QSystemTrayIcon.Information, 4000)
 
     def quit_app(self):
@@ -2311,6 +2957,9 @@ class SnipWindow(QMainWindow):
             self._copy_video()
         elif self.canvas.has_image():
             QGuiApplication.clipboard().setPixmap(self.canvas.export_pixmap())
+        else:
+            return
+        animate_check(self.btn_copy)  # copy icon -> animated check mark -> back (like the Snipping Tool)
 
 
 if __name__ == "__main__":

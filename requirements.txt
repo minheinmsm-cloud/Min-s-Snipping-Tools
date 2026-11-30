@@ -3,3 +3,4 @@ opencv-python-headless==4.10.0.84
 numpy==1.26.4
 imageio-ffmpeg==0.5.1
 pyinstaller==6.10.0
+winsdk==1.0.0b10; sys_platform == "win32"
